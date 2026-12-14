@@ -20,6 +20,18 @@
   figure { margin:0; position:relative; cursor:pointer; background:#171717; border-radius:6px; overflow:hidden; }
   figure img { display:block; width:100%; aspect-ratio:var(--proporcion); object-fit:cover; background:#171717; }
   .nota { position:absolute; top:6px; right:8px; font-size:15px; color:var(--acento); text-shadow:0 0 4px #000; }
+  .chico { font:inherit; font-size:13px; color:var(--texto); background:transparent; border:1px solid var(--suave);
+    border-radius:999px; padding:7px 16px; cursor:pointer; margin-left:6px; }
+  .chico:hover { border-color:var(--acento); color:var(--acento); }
+  #tkPanel { margin:12px auto 0; max-width:420px; padding:0 14px; }
+  #tkPanel[hidden] { display:none; }
+  #tkPanel input { font:inherit; font-size:14px; color:var(--texto); background:#171717; border:1px solid var(--suave);
+    border-radius:6px; padding:8px 10px; width:100%; box-sizing:border-box; margin-bottom:8px; }
+  #tkInfo { margin-top:8px; font-size:12px; color:var(--suave); line-height:1.5; }
+  #borrar { margin-top:12px; font:inherit; font-size:13px; color:#ff6b6b; background:transparent; border:1px solid #ff6b6b;
+    border-radius:999px; padding:7px 16px; cursor:pointer; }
+  #borrar[hidden] { display:none; }
+  #borrar:disabled { opacity:.5; cursor:wait; }
   #visorAudio { margin-top:12px; width:min(92vw, 420px); }
   #visorAudio[hidden] { display:none; }
   #clave { position:fixed; inset:0; z-index:20; background:var(--fondo); display:flex; flex-direction:column;
@@ -55,6 +67,13 @@
   <h1>FOTITO</h1>
   <div id="sub">cargando&hellip;</div>
   <button id="act" type="button">Actualizar</button>
+  <button id="llave" class="chico" type="button">Token</button>
+  <div id="tkPanel" hidden>
+    <input id="tkTxt" type="password" placeholder="pegá acá tu token de GitHub" autocomplete="off" aria-label="Token de GitHub">
+    <button id="tkOk" class="chico" type="button" style="margin-left:0">Guardar</button>
+    <button id="tkNo" class="chico" type="button">Quitar</button>
+    <div id="tkInfo"></div>
+  </div>
 </header>
 <div id="aviso" hidden></div>
 <main id="grid"></main>
@@ -66,6 +85,7 @@
   <button id="sig" class="flecha" type="button" aria-label="Foto siguiente">&#8250;</button>
   <div id="visorInfo"></div>
   <audio id="visorAudio" controls preload="none" hidden></audio>
+  <button id="borrar" type="button" hidden>Borrar esta foto</button>
 </div>
 
 <script>
@@ -88,6 +108,19 @@ var API = 'https://api.github.com/repos/' + encodeURIComponent(usuario) + '/' + 
           '/contents/' + CARPETA + '?ref=' + encodeURIComponent(RAMA);
 
 var el = function (id) { return document.getElementById(id); };
+
+// Token de GitHub (opcional): se guarda SOLO en este navegador, nunca esta en el codigo de la pagina.
+// Con token: se pueden borrar fotos y GitHub deja hacer 5000 consultas por hora (sin token son 60 por hora por conexion).
+function leerToken() { try { return localStorage.getItem('fotito_tk') || ''; } catch (x) { return ''; } }
+function guardarToken(t) { try { if (t) localStorage.setItem('fotito_tk', t); else localStorage.removeItem('fotito_tk'); } catch (x) {} }
+function cabeceras() {
+  var h = { 'Accept': 'application/vnd.github+json' };
+  var t = leerToken();
+  if (t) h['Authorization'] = 'Bearer ' + t;
+  return h;
+}
+var borradas = {};       // archivos recien borrados: GitHub puede tardar un rato en dejar de listarlos
+var ultimaCarga = 0;
 var fotos = [];          // mas nueva primero: {nombre, url, fecha}
 var conocidas = null;    // nombres ya vistas (para marcar las nuevas)
 var abierta = -1;
@@ -138,17 +171,25 @@ function dibujar() {
 
 function cargar() {
   el('sub').textContent = 'buscando fotos…';
-  return fetch(API, { cache: 'no-cache' }).then(function (r) {
+  ultimaCarga = Date.now();
+  return fetch(API, { cache: 'no-cache', headers: cabeceras() }).then(function (r) {
     if (r.status === 404) { fotos = []; dibujar(); aviso('Todavía no hay fotos. Sacá una con el dispositivo.'); el('sub').textContent = '0 fotos'; return null; }
-    if (r.status === 403 || r.status === 429) { throw new Error('GitHub limitó las consultas por un rato. Probá de nuevo en unos minutos.'); }
+    if (r.status === 401) { throw new Error('GitHub no aceptó el token (vencido o mal copiado). Tocá "Token" y quitalo o pegá uno nuevo.'); }
+    if (r.status === 403 || r.status === 429) { throw new Error(leerToken() ? 'GitHub limitó las consultas por un rato (o al token le falta permiso). Probá de nuevo en unos minutos.' : 'GitHub limitó las consultas por un rato (sin token son 60 por hora). Probá en unos minutos, o tocá "Token" y pegá el tuyo para evitarlo.'); }
     if (!r.ok) { throw new Error('No pude leer GitHub (error ' + r.status + '). Revisá que el repositorio sea público.'); }
     return r.json();
   }).then(function (lista) {
     if (!lista) return;
     var sonidos = {};  // NOMBRE.wav acompana a NOMBRE.jpg (puede aparecer un rato despues que la foto)
-    lista.forEach(function (x) { if (x.type === 'file' && /\.wav$/i.test(x.name)) sonidos[x.name.replace(/\.[^.]+$/, '')] = x.download_url; });
+    Object.keys(borradas).forEach(function (k) { if (Date.now() - borradas[k] > 300000) delete borradas[k]; });
+    lista = lista.filter(function (x) { return !borradas[x.name]; });
+    lista.forEach(function (x) { if (x.type === 'file' && /\.wav$/i.test(x.name)) sonidos[x.name.replace(/\.[^.]+$/, '')] = x; });
     var nuevas = lista.filter(function (x) { return x.type === 'file' && /\.(jpe?g|png)$/i.test(x.name); })
-      .map(function (x) { var n = x.name.replace(/\.[^.]+$/, ''); return { nombre: n, url: x.download_url, fecha: fechaDeNombre(n), audio: sonidos[n] || '' }; })
+      .map(function (x) {
+        var n = x.name.replace(/\.[^.]+$/, ''), w = sonidos[n];
+        return { nombre: n, url: x.download_url, fecha: fechaDeNombre(n), archivo: x.name, sha: x.sha,
+                 audio: w ? w.download_url : '', audioArchivo: w ? w.name : '', audioSha: w ? w.sha : '' };
+      })
       .sort(function (a, b) { return a.nombre < b.nombre ? 1 : (a.nombre > b.nombre ? -1 : 0); });
     var vistas = conocidas;
     nuevas.forEach(function (f) { f.nueva = !!vistas && !vistas[f.nombre]; });
@@ -178,6 +219,9 @@ function abrir(i) {
   var au = el('visorAudio');
   au.pause();
   if (f.audio) { au.src = f.audio; au.hidden = false; } else { au.removeAttribute('src'); au.hidden = true; }
+  el('borrar').hidden = !leerToken();
+  el('borrar').disabled = false;
+  el('borrar').textContent = f.audio ? 'Borrar foto y sonido' : 'Borrar esta foto';
   el('visor').hidden = false;
 }
 function cerrar() { el('visorAudio').pause(); el('visor').hidden = true; abierta = -1; }
@@ -208,8 +252,57 @@ function entrar() {
   el('clave').hidden = true;
   cargar();
 }
-document.addEventListener('visibilitychange', function () { if (abiertaSesion && !document.hidden) cargar(); });
-setInterval(function () { if (abiertaSesion && !document.hidden) cargar(); }, CADA_SEGUNDOS * 1000);
+// Sin token se consulta cada 3 minutos (para no gastar las 60 por hora); con token, cada CADA_SEGUNDOS
+function cadaCuanto() { return (leerToken() ? CADA_SEGUNDOS : 180) * 1000; }
+document.addEventListener('visibilitychange', function () { if (abiertaSesion && !document.hidden && Date.now() - ultimaCarga > 20000) cargar(); });
+setInterval(function () { if (abiertaSesion && !document.hidden && Date.now() - ultimaCarga >= cadaCuanto()) cargar(); }, 5000);
+
+// ---- panel del token y borrado
+function infoToken() {
+  el('tkInfo').textContent = leerToken()
+    ? 'Token guardado en este navegador: podés borrar fotos y no te limita GitHub. Usá un token con permiso Contents: Read and write solo para este repositorio.'
+    : 'Sin token podés ver las fotos pero no borrarlas, y GitHub limita las consultas a 60 por hora. El token se guarda solo en este navegador.';
+}
+el('llave').addEventListener('click', function () { el('tkPanel').hidden = !el('tkPanel').hidden; infoToken(); });
+el('tkOk').addEventListener('click', function () {
+  var t = el('tkTxt').value.trim();
+  if (!t) return;
+  guardarToken(t); el('tkTxt').value = ''; infoToken(); cargar();
+});
+el('tkNo').addEventListener('click', function () { guardarToken(''); el('tkTxt').value = ''; infoToken(); cargar(); });
+
+function borrarArchivo(archivo, sha) {
+  var url = 'https://api.github.com/repos/' + encodeURIComponent(usuario) + '/' + encodeURIComponent(repo) + '/contents/' + CARPETA + '/' + encodeURIComponent(archivo);
+  var h = cabeceras(); h['Content-Type'] = 'application/json';
+  return fetch(url, { method: 'DELETE', headers: h, body: JSON.stringify({ message: 'borrar ' + archivo, sha: sha, branch: RAMA }) }).then(function (r) {
+    if (r.ok || r.status === 404) { borradas[archivo] = Date.now(); return; }
+    if (r.status === 401) throw new Error('GitHub no aceptó el token.');
+    if (r.status === 403) throw new Error('El token no tiene permiso para borrar (hace falta Contents: Read and write en este repositorio).');
+    if (r.status === 409 || r.status === 422) throw new Error('La foto cambió en GitHub. Actualizá la página y probá de nuevo.');
+    throw new Error('No se pudo borrar (error ' + r.status + ').');
+  });
+}
+el('borrar').addEventListener('click', function () {
+  if (abierta < 0 || !leerToken()) return;
+  var f = fotos[abierta];
+  if (!confirm('¿Borrar ' + etiqueta(f) + (f.audio ? ' y su sonido' : '') + '? No se puede deshacer.')) return;
+  el('borrar').disabled = true;
+  el('borrar').textContent = 'Borrando…';
+  borrarArchivo(f.archivo, f.sha).then(function () {
+    return f.audioArchivo ? borrarArchivo(f.audioArchivo, f.audioSha) : null;
+  }).then(function () {
+    var i = fotos.indexOf(f);
+    if (i >= 0) fotos.splice(i, 1);
+    dibujar();
+    aviso(fotos.length ? '' : 'Todavía no hay fotos. Sacá una con el dispositivo.');
+    el('sub').textContent = fotos.length + (fotos.length === 1 ? ' foto' : ' fotos');
+    if (!fotos.length) cerrar(); else abrir(Math.min(i, fotos.length - 1));
+  }).catch(function (e) {
+    el('borrar').disabled = false;
+    el('borrar').textContent = 'Borrar esta foto';
+    alert(e && e.message ? e.message : 'No se pudo borrar.');
+  });
+});
 el('clave').addEventListener('submit', function (e) {
   e.preventDefault();
   if (!window.crypto || !crypto.subtle) { el('claveMsg').textContent = 'Abrí la página con https:// para poder entrar.'; return; }
